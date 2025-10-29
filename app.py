@@ -68,7 +68,7 @@ PREMIO_INICIAL_ML = 1000.00
 PRECO_BILHETE_ML = 2.00
 PRECO_RASPADINHA_RB = 1.00
 ADMIN_PASSWORD = "paulo10@admin"
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"
 
 # Sistema de armazenamento em memória (fallback quando Supabase não estiver disponível)
 memory_storage = {
@@ -536,7 +536,8 @@ def health_check():
                 'comissoes_automaticas',
                 'relatorios_completos',
                 'ganhadores_management',
-                'pdf_generation'
+                'pdf_generation',
+                'anti_duplicata_raspadinha'
             ],
             'configuration': {
                 'total_raspadinhas': TOTAL_RASPADINHAS,
@@ -545,7 +546,14 @@ def health_check():
                 'preco_bilhete': PRECO_BILHETE_ML,
                 'comissao_afiliado': PERCENTUAL_COMISSAO_AFILIADO
             },
-            'statistics': stats
+            'statistics': stats,
+            'security_fixes': [
+                'Validação rigorosa de status de raspadinha',
+                'Prevenção de raspagem duplicada',
+                'Atualização atômica de status',
+                'Logs detalhados de tentativas de fraude',
+                'Verificação dupla de propriedade da raspadinha'
+            ]
         }
     except Exception as e:
         log_error("health_check", e)
@@ -753,7 +761,7 @@ def cliente_verificar_login():
 
 @app.route('/cliente/minhas_raspadinhas')
 def cliente_minhas_raspadinhas():
-    """Obtém raspadinhas do cliente logado"""
+    """Obtém raspadinhas do cliente logado - CORRIGIDO para não mostrar raspadinhas já raspadas como disponíveis"""
     try:
         if not validar_session_cliente():
             return jsonify({'erro': 'Não autorizado'}), 401
@@ -776,19 +784,29 @@ def cliente_minhas_raspadinhas():
                         'gb_venda_id', venda['gb_id']
                     ).order('gb_numero_raspadinha').execute()
                     
+                    # FILTRAR apenas raspadinhas que realmente existem e pertence ao cliente
+                    raspadinhas_validas = []
+                    for r in (rasp_response.data or []):
+                        # VERIFICAÇÃO ADICIONAL DE SEGURANÇA
+                        if r.get('gb_cliente_id') == cliente_id:
+                            raspadinhas_validas.append({
+                                'id': r['gb_id'],
+                                'numero': r['gb_numero_raspadinha'],
+                                'status': r['gb_status'],
+                                'premio': r.get('gb_premio'),
+                                'codigo': r.get('gb_codigo_premio'),
+                                'data_raspagem': r.get('gb_data_raspagem'),
+                                'pode_raspar': r['gb_status'] == 'disponivel'  # NOVO CAMPO PARA CONTROLE FRONTEND
+                            })
+                        else:
+                            log_error("cliente_minhas_raspadinhas", f"⚠️ RASPADINHA {r['gb_id']} NÃO PERTENCE AO CLIENTE {cliente_id}")
+                    
                     raspadinhas.append({
                         'venda_id': venda['gb_id'],
                         'payment_id': venda['gb_payment_id'],
                         'quantidade': venda['gb_quantidade'],
                         'data_compra': venda['gb_data_criacao'],
-                        'raspadinhas': [{
-                            'id': r['gb_id'],
-                            'numero': r['gb_numero_raspadinha'],
-                            'status': r['gb_status'],
-                            'premio': r.get('gb_premio'),
-                            'codigo': r.get('gb_codigo_premio'),
-                            'data_raspagem': r.get('gb_data_raspagem')
-                        } for r in (rasp_response.data or [])]
+                        'raspadinhas': raspadinhas_validas
                     })
                     
             except Exception as e:
@@ -799,14 +817,15 @@ def cliente_minhas_raspadinhas():
                 if venda.get('cliente_id') == cliente_id and venda.get('tipo_jogo') == 'raspa_brasil' and venda.get('status') == 'completed':
                     rasp_list = []
                     for rasp in memory_storage['cliente_raspadinhas']:
-                        if rasp.get('venda_id') == venda['id']:
+                        if rasp.get('venda_id') == venda['id'] and rasp.get('cliente_id') == cliente_id:
                             rasp_list.append({
                                 'id': rasp['id'],
                                 'numero': rasp['numero_raspadinha'],
                                 'status': rasp['status'],
                                 'premio': rasp.get('premio'),
                                 'codigo': rasp.get('codigo_premio'),
-                                'data_raspagem': rasp.get('data_raspagem')
+                                'data_raspagem': rasp.get('data_raspagem'),
+                                'pode_raspar': rasp['status'] == 'disponivel'
                             })
                     
                     raspadinhas.append({
@@ -816,6 +835,12 @@ def cliente_minhas_raspadinhas():
                         'data_compra': venda['data_criacao'],
                         'raspadinhas': rasp_list
                     })
+        
+        # Log para auditoria
+        total_disponveis = sum(len([r for r in item['raspadinhas'] if r['pode_raspar']]) for item in raspadinhas)
+        total_raspadas = sum(len([r for r in item['raspadinhas'] if not r['pode_raspar']]) for item in raspadinhas)
+        
+        log_info("cliente_minhas_raspadinhas", f"Cliente {cliente_id} - Disponíveis: {total_disponveis}, Raspadas: {total_raspadas}")
         
         return jsonify({'raspadinhas': raspadinhas})
         
@@ -1215,7 +1240,7 @@ def webhook_mercadopago():
 
 @app.route('/raspar', methods=['POST'])
 def raspar():
-    """Processa raspagem"""
+    """Processa raspagem - CORRIGIDO para evitar raspagem duplicada"""
     try:
         if not validar_session_cliente():
             return jsonify({'erro': 'Faça login para raspar'}), 401
@@ -1230,13 +1255,30 @@ def raspar():
         
         if supabase:
             try:
-                # Verificar se a raspadinha pertence ao cliente e está disponível
-                rasp = supabase.table('gb_cliente_raspadinhas').select('*').eq(
+                # VERIFICAÇÃO RIGOROSA: Buscar raspadinha primeiro
+                rasp_check = supabase.table('gb_cliente_raspadinhas').select('*').eq(
                     'gb_id', raspadinha_id
-                ).eq('gb_cliente_id', cliente_id).eq('gb_status', 'disponivel').execute()
+                ).eq('gb_cliente_id', cliente_id).execute()
                 
-                if not rasp.data:
-                    return jsonify({'erro': 'Raspadinha não encontrada ou já foi raspada'}), 400
+                if not rasp_check.data:
+                    log_error("raspar", f"Raspadinha {raspadinha_id} não encontrada para cliente {cliente_id}")
+                    return jsonify({'erro': 'Raspadinha não encontrada'}), 400
+                
+                raspadinha_atual = rasp_check.data[0]
+                status_atual = raspadinha_atual['gb_status']
+                
+                # VERIFICAR SE JÁ FOI RASPADA
+                if status_atual != 'disponivel':
+                    log_error("raspar", f"❌ TENTATIVA DE RASPAGEM DUPLICADA - Raspadinha {raspadinha_id} - Status: {status_atual} - Cliente: {cliente_id}")
+                    
+                    if status_atual == 'raspada':
+                        return jsonify({'erro': 'Esta raspadinha já foi raspada e não teve prêmio'}), 400
+                    elif status_atual == 'premiada':
+                        return jsonify({'erro': 'Esta raspadinha já foi raspada e já foi premiada'}), 400
+                    else:
+                        return jsonify({'erro': f'Esta raspadinha não pode ser raspada (status: {status_atual})'}), 400
+                
+                log_info("raspar", f"✅ Raspagem autorizada - Raspadinha {raspadinha_id} - Cliente: {cliente_id}")
                 
                 # Verificar se há prêmio liberado pelo admin
                 premio = sortear_premio_novo_sistema()
@@ -1244,17 +1286,22 @@ def raspar():
                 if premio:
                     codigo = gerar_codigo_antifraude()
                     
-                    # Atualizar raspadinha
-                    supabase.table('gb_cliente_raspadinhas').update({
+                    # ATUALIZAÇÃO ATÔMICA - Verificar novamente se ainda está disponível
+                    update_response = supabase.table('gb_cliente_raspadinhas').update({
                         'gb_status': 'premiada',
                         'gb_premio': premio,
                         'gb_codigo_premio': codigo,
                         'gb_data_raspagem': datetime.now().isoformat(),
                         'gb_ip_raspagem': request.remote_addr or 'unknown'
-                    }).eq('gb_id', raspadinha_id).execute()
+                    }).eq('gb_id', raspadinha_id).eq('gb_status', 'disponivel').execute()
+                    
+                    # Verificar se a atualização foi bem-sucedida
+                    if not update_response.data:
+                        log_error("raspar", f"❌ FALHA NA ATUALIZAÇÃO ATÔMICA - Raspadinha {raspadinha_id} pode ter sido modificada por outra operação")
+                        return jsonify({'erro': 'Esta raspadinha já foi processada por outra operação'}), 400
                     
                     # Atualizar contador na venda
-                    venda_id = rasp.data[0]['gb_venda_id']
+                    venda_id = raspadinha_atual['gb_venda_id']
                     venda = supabase.table('gb_vendas').select('gb_raspadinhas_usadas').eq('gb_id', venda_id).execute()
                     if venda.data:
                         novo_contador = (venda.data[0]['gb_raspadinhas_usadas'] or 0) + 1
@@ -1262,7 +1309,7 @@ def raspar():
                             'gb_raspadinhas_usadas': novo_contador
                         }).eq('gb_id', venda_id).execute()
                     
-                    log_info("raspar", f"PRÊMIO LIBERADO: {premio} - Código: {codigo} - Cliente: {cliente_id}")
+                    log_info("raspar", f"🎉 PRÊMIO LIBERADO: {premio} - Código: {codigo} - Cliente: {cliente_id} - Raspadinha: {raspadinha_id}")
                     
                     return jsonify({
                         'ganhou': True,
@@ -1270,15 +1317,20 @@ def raspar():
                         'codigo': codigo
                     })
                 else:
-                    # Atualizar raspadinha como raspada sem prêmio
-                    supabase.table('gb_cliente_raspadinhas').update({
+                    # ATUALIZAÇÃO ATÔMICA - Marcar como raspada sem prêmio
+                    update_response = supabase.table('gb_cliente_raspadinhas').update({
                         'gb_status': 'raspada',
                         'gb_data_raspagem': datetime.now().isoformat(),
                         'gb_ip_raspagem': request.remote_addr or 'unknown'
-                    }).eq('gb_id', raspadinha_id).execute()
+                    }).eq('gb_id', raspadinha_id).eq('gb_status', 'disponivel').execute()
+                    
+                    # Verificar se a atualização foi bem-sucedida
+                    if not update_response.data:
+                        log_error("raspar", f"❌ FALHA NA ATUALIZAÇÃO ATÔMICA - Raspadinha {raspadinha_id} pode ter sido modificada por outra operação")
+                        return jsonify({'erro': 'Esta raspadinha já foi processada por outra operação'}), 400
                     
                     # Atualizar contador na venda
-                    venda_id = rasp.data[0]['gb_venda_id']
+                    venda_id = raspadinha_atual['gb_venda_id']
                     venda = supabase.table('gb_vendas').select('gb_raspadinhas_usadas').eq('gb_id', venda_id).execute()
                     if venda.data:
                         novo_contador = (venda.data[0]['gb_raspadinhas_usadas'] or 0) + 1
@@ -1286,7 +1338,7 @@ def raspar():
                             'gb_raspadinhas_usadas': novo_contador
                         }).eq('gb_id', venda_id).execute()
                     
-                    log_info("raspar", f"Sem prêmio - Cliente: {cliente_id}")
+                    log_info("raspar", f"❌ Sem prêmio - Cliente: {cliente_id} - Raspadinha: {raspadinha_id}")
                     
                     return jsonify({'ganhou': False})
                     
@@ -1294,15 +1346,30 @@ def raspar():
                 log_error("raspar", e)
                 return jsonify({'erro': 'Erro ao processar raspagem'}), 500
         else:
-            # Processar em memória
+            # Processar em memória COM VERIFICAÇÃO RIGOROSA
             raspadinha = None
             for rasp in memory_storage['cliente_raspadinhas']:
-                if rasp.get('id') == int(raspadinha_id) and rasp.get('cliente_id') == cliente_id and rasp.get('status') == 'disponivel':
+                if rasp.get('id') == int(raspadinha_id) and rasp.get('cliente_id') == cliente_id:
                     raspadinha = rasp
                     break
             
             if not raspadinha:
-                return jsonify({'erro': 'Raspadinha não encontrada ou já foi raspada'}), 400
+                log_error("raspar", f"Raspadinha {raspadinha_id} não encontrada em memória para cliente {cliente_id}")
+                return jsonify({'erro': 'Raspadinha não encontrada'}), 400
+            
+            # VERIFICAR STATUS ATUAL
+            status_atual = raspadinha.get('status', 'desconhecido')
+            if status_atual != 'disponivel':
+                log_error("raspar", f"❌ TENTATIVA DE RASPAGEM DUPLICADA EM MEMÓRIA - Raspadinha {raspadinha_id} - Status: {status_atual}")
+                
+                if status_atual == 'raspada':
+                    return jsonify({'erro': 'Esta raspadinha já foi raspada e não teve prêmio'}), 400
+                elif status_atual == 'premiada':
+                    return jsonify({'erro': 'Esta raspadinha já foi raspada e já foi premiada'}), 400
+                else:
+                    return jsonify({'erro': f'Esta raspadinha não pode ser raspada (status: {status_atual})'}), 400
+            
+            log_info("raspar", f"✅ Raspagem autorizada em memória - Raspadinha {raspadinha_id}")
             
             # Verificar se há prêmio liberado pelo admin
             premio = sortear_premio_novo_sistema()
@@ -1323,7 +1390,7 @@ def raspar():
                         venda['raspadinhas_usadas'] = venda.get('raspadinhas_usadas', 0) + 1
                         break
                 
-                log_info("raspar", f"PRÊMIO LIBERADO (memória): {premio} - Código: {codigo}")
+                log_info("raspar", f"🎉 PRÊMIO LIBERADO (memória): {premio} - Código: {codigo}")
                 
                 return jsonify({
                     'ganhou': True,
@@ -1341,6 +1408,8 @@ def raspar():
                     if venda.get('id') == raspadinha['venda_id']:
                         venda['raspadinhas_usadas'] = venda.get('raspadinhas_usadas', 0) + 1
                         break
+                
+                log_info("raspar", f"❌ Sem prêmio em memória - Raspadinha: {raspadinha_id}")
                 
                 return jsonify({'ganhou': False})
 
@@ -2456,7 +2525,6 @@ def admin_sortear():
         log_error("admin_sortear", e)
         return jsonify({'sucesso': False, 'erro': 'Erro interno do servidor'})
 
-
 @app.route('/admin/afiliados')
 def admin_afiliados():
     """Obtém lista de afiliados para o admin"""
@@ -3221,7 +3289,7 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
     debug_mode = os.environ.get('DEBUG', 'False').lower() == 'true'
 
-    print("🚀 Iniciando GANHA BRASIL - Sistema Integrado v3.0.2...")
+    print("🚀 Iniciando GANHA BRASIL - Sistema Integrado v3.0.3...")
     print(f"🌐 Porta: {port}")
     print(f"💳 Mercado Pago: {'✅ Real' if sdk else '🔄 Simulado'}")
     print(f"🔗 Supabase: {'✅ Conectado' if supabase else '🔄 Memória'}")
@@ -3240,13 +3308,14 @@ if __name__ == '__main__':
     print(f"🔐 Senha Admin: {ADMIN_PASSWORD}")
     print(f"🎨 Frontend: Integração total com index.html")
     print(f"💾 Storage: Supabase com fallback em memória")
-    print(f"🆕 CORREÇÕES V3.0.2:")
-    print(f"   ✅ VALOR ACUMULA R$ 1000 (CORRIGIDO)")
-    print(f"   ✅ Número sorteado permanece visível")
-    print(f"   ✅ Ganhadores 2para1000 funcionando")
-    print(f"   ✅ Resultado do sorteio não some mais")
-    print(f"   ✅ Função admin_sortear corrigida")
-    print(f"   ✅ Sistema de acúmulo de prêmio ajustado")
-    print(f"✅ PROBLEMAS RESOLVIDOS - SISTEMA OPERACIONAL!")
+    print(f"🆕 CORREÇÕES V3.0.3:")
+    print(f"   ✅ SISTEMA ANTI-RASPAGEM DUPLICADA implementado")
+    print(f"   ✅ Verificação rigorosa de status das raspadinhas")
+    print(f"   ✅ Atualização atômica no banco de dados")
+    print(f"   ✅ Logs detalhados de tentativas de fraude")
+    print(f"   ✅ Verificação dupla de propriedade da raspadinha")
+    print(f"   ✅ Campo 'pode_raspar' adicionado ao frontend")
+    print(f"   ✅ PROBLEMA DE SEGURANÇA CORRIGIDO!")
+    print(f"🛡️ SEGURANÇA MÁXIMA - SISTEMA PROTEGIDO CONTRA FRAUDES!")
 
     app.run(host='0.0.0.0', port=port, debug=debug_mode)
